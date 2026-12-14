@@ -9,6 +9,7 @@ from model_core import (
     EXPECTED_FEATURES,
     DualPerSensorSVM,
     check_sample_sanity,
+    raw2lux,
 )
 
 BASE_URL = "http://10.87.1.90"
@@ -90,16 +91,18 @@ def predict_live():
     global clf
     sample = req()
     s1_clr, s2_clr = sample[8], sample[18]
+    s1_lx = raw2lux(sample[:10])
+    s2_lx = raw2lux(sample[10:])
     if clf is None:
         if not fit():
-            return None, 0.0, f"S1_C={s1_clr:<3d} S2_C={s2_clr:<3d}"
+            return None, 0.0, f"S1={s1_lx:.2f}lx(C={s1_clr}) S2={s2_lx:.2f}lx(C={s2_clr})"
 
     info = clf.inspect_rows([sample])[0]
     label = info["label"]
     conf = info["conf"] * 100.0
     detail = (
-        f"S1:{info['s1_label']}({info['s1_conf']*100:3.0f}%,C={s1_clr}) "
-        f"S2:{info['s2_label']}({info['s2_conf']*100:3.0f}%,C={s2_clr})"
+        f"S1:{info['s1_label']}({info['s1_conf']*100:3.0f}%,{info['s1_lux']:.2f}lx,C={s1_clr}) "
+        f"S2:{info['s2_label']}({info['s2_conf']*100:3.0f}%,{info['s2_lux']:.2f}lx,C={s2_clr})"
     )
     return label, conf, detail
 
@@ -108,10 +111,15 @@ def record_sample(cls_name, target_list):
     sample = req()
     warns = check_sample_sanity(sample, cls_name)
     target_list.append(sample)
+    setattr(c, cls_name, list(target_list))
+    if hasattr(c, "save"):
+        c.save()
     history_stack.append(cls_name)
+    s1_lx = raw2lux(sample[:10])
+    s2_lx = raw2lux(sample[10:])
     print(
         f"\n[+RECORD] {cls_name}: รวม {len(target_list)} ตัวอย่าง "
-        f"(S1_Clear={sample[8]}, S2_Clear={sample[18]})"
+        f"(S1={s1_lx:.2f}lx/C={sample[8]}, S2={s2_lx:.2f}lx/C={sample[18]})"
     )
     for w in warns:
         print(f"  [คำเตือน!] {w} (กด Z เพื่อยกเลิกแถวนี้ได้ทันที)")

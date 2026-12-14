@@ -13,6 +13,76 @@ ALL_CLASSES = ("blue5", "white5", "white2", "mix")
 
 FEATURE_LABELS_SINGLE = ("LogClear", "BlueRatio", "WarmRatio", "CyanRatio")
 
+# สัมประสิทธิ์ CIE 1931 Photopic V(lambda) สำหรับ AS7341 ช่อง F1..F8 (อ้างอิงสเปกความไวแสง DS000504)
+AS7341_LUX_WEIGHTS = np.array(
+    [
+        0.0,       # F1 (415 nm)
+        27.3623,   # F2 (445 nm)
+        33.6760,   # F3 (480 nm)
+        280.6139,  # F4 (515 nm)
+        380.1775,  # F5 (555 nm - จุดสูงสุดความไวตามนุษย์)
+        222.3414,  # F6 (590 nm)
+        68.9140,   # F7 (630 nm)
+        0.0,       # F8 (680 nm)
+    ],
+    dtype=float,
+)
+
+DEFAULT_GAIN = 512.0
+DEFAULT_ATIME = 71
+DEFAULT_ASTEP = 999
+
+
+def raw2lux(arr10, gain=DEFAULT_GAIN, atime=DEFAULT_ATIME, astep=DEFAULT_ASTEP, calibration_factor=1.0):
+    """
+    คำนวณค่าความสว่าง Photopic Illuminance (Lux) บนหน้าเซนเซอร์ AS7341 จาก 10 ช่อง [F1..F8, Clear, NIR]
+    รองรับทั้งอินพุตแถวเดียว (1D shape=(10,)) และหลายแถว (2D shape=(N, 10))
+    """
+    a = np.asarray(arr10, dtype=float)
+    single_input = (a.ndim == 1)
+    if single_input:
+        a = a.reshape(1, -1)
+
+    t_int_ms = (float(atime) + 1.0) * (float(astep) + 1.0) * 0.00278
+    denom = max(float(gain) * t_int_ms, 1e-9)
+    weighted = np.dot(np.maximum(a[:, :8], 0.0), AS7341_LUX_WEIGHTS)
+    lux_vals = np.maximum(0.0, (weighted / denom) * float(calibration_factor))
+    return float(lux_vals[0]) if single_input else lux_vals
+
+
+def extract_pair_diagnostics(X20, gain=DEFAULT_GAIN, atime=DEFAULT_ATIME, astep=DEFAULT_ASTEP):
+    """
+    สกัดเมทริกซ์ตัวแปรเชิงฟิสิกส์ของคู่เซนเซอร์ S1 (ขอบบน) และ S2 (ขอบล่าง)
+    สำหรับใช้วิเคราะห์และสร้างกราฟอธิบายผลใน report.py
+    """
+    X_arr = np.asarray(X20, dtype=float)
+    if X_arr.ndim == 1:
+        X_arr = X_arr.reshape(1, -1)
+
+    f1 = extract_single_sensor_features(X_arr[:, :10])
+    f2 = extract_single_sensor_features(X_arr[:, 10:])
+    c1 = np.maximum(X_arr[:, 8], 0.0)
+    c2 = np.maximum(X_arr[:, 18], 0.0)
+    lux1 = raw2lux(X_arr[:, :10], gain=gain, atime=atime, astep=astep)
+    lux2 = raw2lux(X_arr[:, 10:], gain=gain, atime=atime, astep=astep)
+    clear_ratio = np.minimum(c1, c2) / np.maximum(np.maximum(c1, c2), 1.0)
+    lux_ratio = np.minimum(lux1, lux2) / np.maximum(np.maximum(lux1, lux2), 1e-6)
+    blue_diff = np.abs(f1[:, 1] - f2[:, 1])
+    warm_diff = np.abs(f1[:, 2] - f2[:, 2])
+
+    return {
+        "s1_features": f1,
+        "s2_features": f2,
+        "s1_clear": c1,
+        "s2_clear": c2,
+        "s1_lux": lux1,
+        "s2_lux": lux2,
+        "clear_ratio": clear_ratio,
+        "lux_ratio": lux_ratio,
+        "blue_diff": blue_diff,
+        "warm_diff": warm_diff,
+    }
+
 
 def extract_single_sensor_features(arr10):
     """
@@ -220,6 +290,12 @@ class DualPerSensorSVM(BaseEstimator, ClassifierMixin):
             X_arr = X_arr.reshape(1, -1)
 
         n = len(X_arr)
+        diag = extract_pair_diagnostics(X_arr)
+        f1 = diag["s1_features"]
+        f2 = diag["s2_features"]
+        lux1 = diag["s1_lux"]
+        lux2 = diag["s2_lux"]
+
         if not self.has_pure_:
             return [
                 {
@@ -229,16 +305,27 @@ class DualPerSensorSVM(BaseEstimator, ClassifierMixin):
                     "s1_conf": 0.0,
                     "s2_label": "off",
                     "s2_conf": 0.0,
+                    "s1_clear": float(diag["s1_clear"][i]),
+                    "s2_clear": float(diag["s2_clear"][i]),
+                    "s1_lux": float(lux1[i]),
+                    "s2_lux": float(lux2[i]),
+                    "s1_blue": float(f1[i, 1]),
+                    "s2_blue": float(f2[i, 1]),
+                    "s1_warm": float(f1[i, 2]),
+                    "s2_warm": float(f2[i, 2]),
+                    "clear_ratio": float(diag["clear_ratio"][i]),
+                    "blue_diff": float(diag["blue_diff"][i]),
+                    "dark_thr_s1": 15.0,
+                    "dark_thr_s2": 15.0,
+                    "eff_clear_ratio_thr": float(self.min_clear_ratio),
+                    "max_blue_diff_thr": float(self.max_blue_diff),
                     "reason": "no_pure_classes",
                 }
-                for _ in range(n)
+                for i in range(n)
             ]
 
         s1_lbl, s1_conf, _ = self.head_s1_.predict_head(X_arr[:, :10])
         s2_lbl, s2_conf, _ = self.head_s2_.predict_head(X_arr[:, 10:])
-
-        f1 = extract_single_sensor_features(X_arr[:, :10])
-        f2 = extract_single_sensor_features(X_arr[:, 10:])
 
         pair_mix_probs = np.zeros(n)
         if self.pair_Fallback_ is not None:
@@ -256,62 +343,44 @@ class DualPerSensorSVM(BaseEstimator, ClassifierMixin):
         for i in range(n):
             l1, cf1 = str(s1_lbl[i]), float(s1_conf[i])
             l2, cf2 = str(s2_lbl[i]), float(s2_conf[i])
-            c1, c2 = float(X_arr[i, 8]), float(X_arr[i, 18])
-            clear_ratio = min(c1, c2) / max(c1, c2, 1.0)
-            blue_diff = abs(float(f1[i, 1]) - float(f2[i, 1]))
+            c1, c2 = float(diag["s1_clear"][i]), float(diag["s2_clear"][i])
+            clear_ratio = float(diag["clear_ratio"][i])
+            blue_diff = float(diag["blue_diff"][i])
 
             if l1 == "off" or l2 == "off":
-                results.append({
-                    "label": "mix",
-                    "conf": 0.98,
-                    "s1_label": l1,
-                    "s1_conf": cf1,
-                    "s2_label": l2,
-                    "s2_conf": cf2,
-                    "reason": "sensor_dark",
-                })
+                out_lbl, out_cf, reason = "mix", 0.98, "sensor_dark"
             elif l1 != l2:
-                mix_cf = max(0.85, (cf1 + cf2) / 2.0)
-                results.append({
-                    "label": "mix",
-                    "conf": float(min(0.99, mix_cf)),
-                    "s1_label": l1,
-                    "s1_conf": cf1,
-                    "s2_label": l2,
-                    "s2_conf": cf2,
-                    "reason": "mismatch_class",
-                })
+                out_lbl, out_cf, reason = "mix", float(min(0.99, max(0.85, (cf1 + cf2) / 2.0))), "mismatch_class"
             elif clear_ratio < self.effective_clear_ratio_ or blue_diff > self.max_blue_diff:
-                results.append({
-                    "label": "mix",
-                    "conf": 0.88,
-                    "s1_label": l1,
-                    "s1_conf": cf1,
-                    "s2_label": l2,
-                    "s2_conf": cf2,
-                    "reason": "asymmetric_beam",
-                })
+                out_lbl, out_cf, reason = "mix", 0.88, "asymmetric_beam"
             elif min(cf1, cf2) < eff_min_conf or pair_mix_probs[i] > 0.80:
-                results.append({
-                    "label": "mix",
-                    "conf": float(max(1.0 - min(cf1, cf2), pair_mix_probs[i])),
-                    "s1_label": l1,
-                    "s1_conf": cf1,
-                    "s2_label": l2,
-                    "s2_conf": cf2,
-                    "reason": "low_confidence",
-                })
+                out_lbl, out_cf, reason = "mix", float(max(1.0 - min(cf1, cf2), pair_mix_probs[i])), "low_confidence"
             else:
-                joint_conf = float(np.sqrt(cf1 * cf2))
-                results.append({
-                    "label": l1,
-                    "conf": joint_conf,
-                    "s1_label": l1,
-                    "s1_conf": cf1,
-                    "s2_label": l2,
-                    "s2_conf": cf2,
-                    "reason": "matched",
-                })
+                out_lbl, out_cf, reason = l1, float(np.sqrt(cf1 * cf2)), "matched"
+
+            results.append({
+                "label": out_lbl,
+                "conf": out_cf,
+                "s1_label": l1,
+                "s1_conf": cf1,
+                "s2_label": l2,
+                "s2_conf": cf2,
+                "s1_clear": c1,
+                "s2_clear": c2,
+                "s1_lux": float(lux1[i]),
+                "s2_lux": float(lux2[i]),
+                "s1_blue": float(f1[i, 1]),
+                "s2_blue": float(f2[i, 1]),
+                "s1_warm": float(f1[i, 2]),
+                "s2_warm": float(f2[i, 2]),
+                "clear_ratio": clear_ratio,
+                "blue_diff": blue_diff,
+                "dark_thr_s1": float(self.head_s1_.dark_threshold_),
+                "dark_thr_s2": float(self.head_s2_.dark_threshold_),
+                "eff_clear_ratio_thr": float(self.effective_clear_ratio_),
+                "max_blue_diff_thr": float(self.max_blue_diff),
+                "reason": reason,
+            })
         return results
 
     def predict(self, X):
