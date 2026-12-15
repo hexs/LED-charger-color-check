@@ -31,10 +31,12 @@ const char index_html[] PROGMEM = R"rawliteral(
     .badge-err { background: #f8d7da; color: #842029; }
     .badge-warn { background: #fff3cd; color: #664d03; display: none; }
     .badge-info { background: #e2e3e5; color: #41464b; font-weight: normal; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 12px; margin-bottom: 12px; }
     .card { background: #fff; padding: 12px 14px; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
     .card .label { font-size: 12px; color: #666; }
     .card .val { font-size: 18px; font-weight: bold; margin-top: 4px; }
+    .card .val-lux { color: #0d6efd; }
+    .card .val-lux.sat { color: #b45309; }
     .swatch { width: 100%; height: 28px; border-radius: 6px; border: 1px solid #ccc; margin-top: 4px; }
     .ch-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); gap: 8px; margin-bottom: 16px; }
     .ch-pill { background: #fff; border-radius: 7px; padding: 7px 8px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,0.06); border-top: 4px solid #ccc; }
@@ -96,6 +98,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       </select>
     </label>
     <span id="satInfo" class="badge badge-info">Sat Limit: -</span>
+    <span id="wifiInfo" class="badge badge-info">Wi-Fi: -</span>
     <span>API: <a href="/api/data" target="_blank">/api/data</a></span>
   </div>
 
@@ -126,6 +129,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     </div>
     <div class="cards">
       <div class="card"><div class="label">Estimated Color Preview</div><div id="s1Swatch" class="swatch"></div></div>
+      <div class="card"><div class="label">Est. Illuminance (Lux)</div><div id="s1Lux" class="val val-lux">-</div></div>
       <div class="card"><div class="label">Est. RGB (0-255)</div><div id="s1Rgb" class="val">-</div></div>
       <div class="card"><div class="label">Peak Visible Band</div><div id="s1Peak" class="val">-</div></div>
       <div class="card"><div class="label">Clear (Broadband)</div><div id="s1Clear" class="val">-</div></div>
@@ -147,6 +151,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     </div>
     <div class="cards">
       <div class="card"><div class="label">Estimated Color Preview</div><div id="s2Swatch" class="swatch"></div></div>
+      <div class="card"><div class="label">Est. Illuminance (Lux)</div><div id="s2Lux" class="val val-lux">-</div></div>
       <div class="card"><div class="label">Est. RGB (0-255)</div><div id="s2Rgb" class="val">-</div></div>
       <div class="card"><div class="label">Peak Visible Band</div><div id="s2Peak" class="val">-</div></div>
       <div class="card"><div class="label">Clear (Broadband)</div><div id="s2Clear" class="val">-</div></div>
@@ -179,8 +184,8 @@ const char index_html[] PROGMEM = R"rawliteral(
       { key: 'nir',   label: 'NIR (910nm)', nm: 910, color: '#590d22', vis: false }
     ];
 
-    const BAR_CHANNELS = ALL_CHANNELS; // แสดงครบทั้ง 10 ช่องบน Bar Chart
-    const VIS_CHANNELS = ALL_CHANNELS.filter(c => c.vis); // 8 ช่องแสงที่ตามองเห็นสำหรับกราฟเส้นสเปกตรัม
+    const BAR_CHANNELS = ALL_CHANNELS;
+    const VIS_CHANNELS = ALL_CHANNELS.filter(c => c.vis);
 
     const Y_LEVELS = [
       { max: 50,    step: 10 },
@@ -202,6 +207,19 @@ const char index_html[] PROGMEM = R"rawliteral(
     let yScaleMode = 'auto';
     const SCALE_DOWN_DELAY_MS = 2000;
 
+    function formatLux(luxVal, isSat) {
+      const v = Math.max(0, Number(luxVal) || 0);
+      let numStr;
+      if (v < 10) {
+        numStr = v.toFixed(2);
+      } else if (v < 100) {
+        numStr = v.toFixed(1);
+      } else {
+        numStr = Math.round(v).toLocaleString();
+      }
+      return isSat ? `> ${numStr} lx ⚠️` : `${numStr} lx`;
+    }
+
     function buildChannelPills(prefix) {
       const container = document.getElementById(prefix + 'Channels');
       container.innerHTML = ALL_CHANNELS.map(ch => `
@@ -214,7 +232,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
     function createSensorView(prefix, labelName) {
       buildChannelPills(prefix);
-      const initLevel = Y_LEVELS[4]; // เริ่มต้นที่เพดาน 1,000
+      const initLevel = Y_LEVELS[4];
 
       // 1) Bar Chart ครบทั้ง 10 ช่อง (F1..F8, Clear, NIR)
       const barChart = new Chart(document.getElementById(prefix + 'Bar'), {
@@ -422,12 +440,15 @@ const char index_html[] PROGMEM = R"rawliteral(
       const p = view.prefix;
       const badge = document.getElementById(p + 'Badge');
       const sat = document.getElementById(p + 'Sat');
+      const luxEl = document.getElementById(p + 'Lux');
       const raw = s.raw || {};
 
       if (!s.connected) {
         badge.textContent = '❌ Disconnected (รอเชื่อมต่อใหม่...)';
         badge.className = 'badge badge-err';
         sat.style.display = 'none';
+        luxEl.textContent = '-';
+        luxEl.classList.remove('sat');
         document.getElementById(p + 'Rgb').textContent = '-';
         document.getElementById(p + 'Peak').textContent = '-';
         document.getElementById(p + 'Clear').textContent = '-';
@@ -440,6 +461,9 @@ const char index_html[] PROGMEM = R"rawliteral(
         badge.textContent = '● Connected';
         badge.className = 'badge badge-ok';
         sat.style.display = s.saturated ? 'inline-block' : 'none';
+
+        luxEl.textContent = formatLux(s.lux, s.saturated);
+        luxEl.classList.toggle('sat', Boolean(s.saturated));
 
         document.getElementById(p + 'Rgb').textContent = `${s.rgb.r}, ${s.rgb.g}, ${s.rgb.b}`;
         document.getElementById(p + 'Clear').textContent = `${raw.clear ?? 0}`;
@@ -494,6 +518,10 @@ const char index_html[] PROGMEM = R"rawliteral(
             if (Number(gSel.value) !== Number(d.config.gain)) gSel.value = String(d.config.gain);
             if (Number(iSel.value) !== Number(d.config.integration_ms)) iSel.value = String(d.config.integration_ms);
           }
+        }
+
+        if (d.wifi) {
+          document.getElementById('wifiInfo').textContent = `Wi-Fi: ${d.wifi.ssid} (${d.wifi.ip} | ${d.wifi.rssi} dBm)`;
         }
 
         if (d.led) {

@@ -6,6 +6,10 @@
 
 #define DEVICE_HOSTNAME "as7341"
 
+// ตัวคูณปรับเทียบค่าความสว่าง (1.0f = ค่ามาตรฐานตามสเปกชิปเปลือย)
+// หากวัดเทียบกับ Lux Meter จริง ให้ตั้งเป็น: (ค่าจาก Lux Meter) / (ค่าที่อ่านได้บนเว็บ)
+#define LUX_CAL_FACTOR 1.0f
+
 #define I2C1_SDA 4
 #define I2C1_SCL 5
 #define I2C2_SDA 6
@@ -89,10 +93,11 @@ const int SENSOR_PINS[2][2] = { { I2C1_SDA, I2C1_SCL }, { I2C2_SDA, I2C2_SCL } }
 WebServer server(80);
 
 struct SensorConfig {
-  float gain = 512.0f;  // 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512
-  int intMs = 200;      // Preset: 10, 29, 50, 100, 200, 500 ms
+  float gain = 512.0f;         // 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512
+  int intMs = 200;             // Preset: 10, 29, 50, 100, 200, 500 ms
   uint8_t atime = 71;
-  uint16_t astep = 999;  // (71+1)*(999+1)*2.78us ≈ 200.2ms
+  uint16_t astep = 999;        // (71+1)*(999+1)*2.78us = 200.16ms
+  float exactIntMs = 200.16f;  // เวลาเปิดรับแสงจริงสำหรับคำนวณ Basic Counts / Lux
   uint16_t satLimit = 64224;
 } cfg;
 
@@ -102,6 +107,7 @@ struct SensorData {
   uint16_t f5 = 0, f6 = 0, f7 = 0, f8 = 0;
   uint16_t clear = 0, nir = 0;
   float red = 0, green = 0, blue = 0;
+  float lux = 0.0f;
   bool saturated = false;
 };
 
@@ -131,6 +137,7 @@ void clearSensorData(int idx) {
   s.f1 = s.f2 = s.f3 = s.f4 = s.f5 = s.f6 = s.f7 = s.f8 = 0;
   s.clear = s.nir = 0;
   s.red = s.green = s.blue = 0;
+  s.lux = 0.0f;
   s.saturated = false;
 }
 
@@ -199,14 +206,36 @@ void applySensorConfig(float gainVal, int intMsVal) {
     cfg.astep = 359;
   }
 
-  uint32_t maxCounts = (uint32_t)(cfg.atime + 1) * (uint32_t)(cfg.astep + 1);
-  if (maxCounts > 65535) maxCounts = 65535;
+  uint32_t totalSteps = (uint32_t)(cfg.atime + 1) * (uint32_t)(cfg.astep + 1);
+  cfg.exactIntMs = (float)totalSteps * 0.00278f;
+
+  uint32_t maxCounts = (totalSteps > 65535) ? 65535 : totalSteps;
   cfg.satLimit = (uint16_t)(maxCounts * 98 / 100);
 
   for (int i = 0; i < 2; i++) {
     applySensorConfigTo(i);
   }
   lastReadTime = millis();
+}
+
+// คำนวณค่า Photopic Illuminance (Lux) จากทั้ง 8 ช่องแสงที่ตามองเห็นตามกราฟ CIE 1931 V(lambda)
+float calculateSensorLux(const SensorData& s) {
+  float normFactor = cfg.gain * cfg.exactIntMs;
+  if (normFactor <= 0.0f) return 0.0f;
+
+  // สัมประสิทธิ์ถ่วงน้ำหนัก CIE 1931 Photopic V(lambda) ที่ชดเชย Spectral Responsivity ของ AS7341 แต่ละช่องแล้ว
+  float weightedCounts =
+      (5.22f   * (float)s.f1) +  // 415nm (Violet)
+      (26.22f  * (float)s.f2) +  // 445nm (Indigo)
+      (87.56f  * (float)s.f3) +  // 480nm (Blue)
+      (399.88f * (float)s.f4) +  // 515nm (Cyan)
+      (669.62f * (float)s.f5) +  // 555nm (Green — จุดสูงสุดของตามนุษย์)
+      (388.18f * (float)s.f6) +  // 590nm (Yellow)
+      (90.59f  * (float)s.f7) +  // 630nm (Orange)
+      (2.38f   * (float)s.f8);   // 680nm (Red)
+
+  float lux = (weightedCounts / normFactor) * LUX_CAL_FACTOR;
+  return (lux > 0.0f) ? lux : 0.0f;
 }
 
 // ================= ฟังก์ชันจัดการ Wi-Fi และป้องกัน IP ผิดวง =================
@@ -476,6 +505,7 @@ String sensorToJson(int idx) {
   j += "\"connected\":" + String(s.connected ? "true" : "false") + ",";
   j += "\"raw\":" + rawToJson(s) + ",";
   j += "\"rgb\":{\"r\":" + String((int)s.red) + ",\"g\":" + String((int)s.green) + ",\"b\":" + String((int)s.blue) + "},";
+  j += "\"lux\":" + String(s.lux, 2) + ",";
   j += "\"saturated\":" + String(s.saturated ? "true" : "false") + "}";
   return j;
 }
@@ -497,11 +527,13 @@ void handleApiData() {
           + "\",\"rssi\":" + String(WiFi.RSSI()) + "},";
   json += "\"config\":{\"gain\":" + formatGainString(cfg.gain)
           + ",\"integration_ms\":" + String(cfg.intMs)
+          + ",\"exact_int_ms\":" + String(cfg.exactIntMs, 2)
           + ",\"atime\":" + String(cfg.atime)
           + ",\"astep\":" + String(cfg.astep)
           + ",\"sat_limit\":" + String(cfg.satLimit) + "},";
   json += "\"raw\":" + rawToJson(s1) + ",";
   json += "\"rgb\":{\"r\":" + String((int)s1.red) + ",\"g\":" + String((int)s1.green) + ",\"b\":" + String((int)s1.blue) + "},";
+  json += "\"lux\":" + String(s1.lux, 2) + ",";
   json += "\"wavelengths_nm\":{\"f1\":415,\"f2\":445,\"f3\":480,\"f4\":515,\"f5\":555,\"f6\":590,\"f7\":630,\"f8\":680,\"nir\":910},";
   json += "\"saturated\":" + String(s1.saturated ? "true" : "false") + ",";
   json += "\"sensors\":[" + sensorToJson(0) + "," + sensorToJson(1) + "],";
@@ -519,6 +551,7 @@ void handleApiConfig() {
 
   String json = "{\"status\":\"ok\",\"gain\":" + formatGainString(cfg.gain)
                 + ",\"integration_ms\":" + String(cfg.intMs)
+                + ",\"exact_int_ms\":" + String(cfg.exactIntMs, 2)
                 + ",\"sat_limit\":" + String(cfg.satLimit) + "}";
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.send(200, "application/json", json);
@@ -603,6 +636,8 @@ void readSingleSensor(int idx) {
     s.f5 >= cfg.satLimit || s.f6 >= cfg.satLimit || s.f7 >= cfg.satLimit || s.f8 >= cfg.satLimit ||
     s.clear >= cfg.satLimit || s.nir >= cfg.satLimit
   );
+
+  s.lux = calculateSensorLux(s);
 }
 
 void setup() {
