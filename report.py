@@ -570,13 +570,19 @@ def plot_fig3_svm_boundaries(X, y, sample_ids, active_classes, out_dir):
         ax_right.set_ylabel("Raw Clear Counts (exact scale)", fontsize=9, color="#444")
 
         ax.grid(True, linestyle="--", alpha=0.38)
-        ax.legend(loc="upper center", fontsize=8.4, ncol=2, framealpha=0.92)
+        ax.legend(
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.08),
+            fontsize=8.2,
+            ncol=3,
+            framealpha=0.95,
+        )
 
     fig.suptitle(
         "Figure 3: True 4D RBF-SVM Decision Regions + Confidence Contours + Dark Gate (Note: m0..mN rejected when S1 != S2)",
-        fontsize=12.5, fontweight="bold",
+        fontsize=12.5, fontweight="bold", y=0.99,
     )
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    fig.tight_layout(rect=[0, 0, 1, 0.91])
     path = os.path.join(out_dir, f"{date} 03_model_explainability.png")
     fig.savefig(path, dpi=180)
     return path
@@ -835,6 +841,8 @@ def plot_fig5_sample_audit(X, y, sample_ids, active_classes, out_dir):
     )
 
     ax_bar.set_xlim(0.0, 168.0)
+    ax_bar.set_xticks([0, 20, 40, 60, 80, 100])
+    ax_bar.set_xticklabels(["0%", "20%", "40%", "60%", "80%", "100%"])
     ax_bar.axvline(100.0, color="#95a5a6", linestyle=":", linewidth=1.0)
     ax_bar.set_yticks(y_pos)
     ax_bar.set_yticklabels(sample_ids, fontsize=8.8)

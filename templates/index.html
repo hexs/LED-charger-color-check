@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dual AS7341 USB-C LED Color Check — QC Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- ==================== TOP TOOLBAR ==================== -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>USB-C Dual AS7341 QC Inspector</h1>
+        <span id="espStatusText" class="sub-status">กำลังเชื่อมต่อ ESP32...</span>
+      </div>
+    </div>
+
+    <div class="toolbar-controls">
+      <div class="ctrl-group">
+        <label for="gainSelect">Gain</label>
+        <select id="gainSelect" onchange="onChangeEspConfig()">
+          <option value="64">64X</option>
+          <option value="128">128X</option>
+          <option value="256">256X</option>
+          <option value="512" selected>512X (กล่องมืด)</option>
+        </select>
+      </div>
+
+      <div class="ctrl-group">
+        <label for="intSelect">Integration</label>
+        <select id="intSelect" onchange="onChangeEspConfig()">
+          <option value="50">50 ms</option>
+          <option value="100">100 ms</option>
+          <option value="200" selected>200 ms (แนะนำ)</option>
+          <option value="500">500 ms</option>
+        </select>
+      </div>
+
+      <button id="btnPause" class="btn btn-outline" onclick="togglePause()">⏸ Pause</button>
+
+      <button id="btnModeLock" class="btn btn-lock locked" onclick="toggleTrainingLock()" title="ปลดล็อกเพื่อเปิดปุ่มและคีย์ลัด B/W/D/M/Z สำหรับเก็บตัวอย่าง">
+        🔒 Inspection Mode (ล็อกคีย์ลัด)
+      </button>
+
+      <button id="btnDrawerToggle" class="btn btn-primary" onclick="toggleDrawer()">
+        📂 Dataset &amp; Reports <span id="badgeTotalSamples" class="pill-count">0</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ==================== AMBIENT ALERT BANNER ==================== -->
+  <div id="ambientBanner" class="alert-banner hidden">
+    ⚠️ <strong>ตรวจพบแสงไฟภายนอกรั่วเข้ากล่อง (Box Open / High NIR)!</strong>
+    กรุณาปิดฝากล่องทึบแสงให้สนิทก่อนทำการตรวจสอบหรือบันทึกตัวอย่าง
+  </div>
+
+  <!-- ==================== MAIN WORKSPACE ==================== -->
+  <div class="workspace">
+    <main class="main-panel">
+      <!-- QC PRODUCTION SESSION COUNTER STRIP -->
+      <section class="qc-counter-strip">
+        <div class="qc-kpis">
+          <div class="kpi-box">
+            <span class="kpi-lbl">TOTAL INSPECTED</span>
+            <span id="kpiTotal" class="kpi-val">0</span>
+          </div>
+          <div class="kpi-box kpi-ok">
+            <span class="kpi-lbl">PASS (OK)</span>
+            <span id="kpiOk" class="kpi-val">0</span>
+          </div>
+          <div class="kpi-box kpi-ng">
+            <span class="kpi-lbl">REJECT (NG / MIX)</span>
+            <span id="kpiNg" class="kpi-val">0</span>
+          </div>
+          <div class="kpi-box kpi-yield">
+            <span class="kpi-lbl">YIELD RATE</span>
+            <span id="kpiYield" class="kpi-val">0.0%</span>
+          </div>
+        </div>
+
+        <div class="qc-actions">
+          <button class="btn btn-ok-log" onclick="logCurrentInspection()" title="กดปุ่มนี้หรือกด Spacebar เพื่อบันทึกผลตรวจชิ้นงานปัจจุบันลงตารางสถิติ">
+            ✅ บันทึกผลชิ้นนี้ [Space]
+          </button>
+          <button id="btnAutoCount" class="btn btn-outline" onclick="toggleAutoCount()" title="นับชิ้นงานอัตโนมัติเมื่อเสียบชิ้นงานเข้าในกล่องมืดแล้วถอดสลับชิ้นถัดไป">
+            🤖 Auto-Count: OFF
+          </button>
+          <a class="btn btn-primary" href="/api/session/export_csv" style="text-decoration:none;">
+            📥 Export CSV
+          </a>
+          <button class="btn btn-outline" onclick="resetSessionStats()">↺ Reset</button>
+        </div>
+      </section>
+
+      <!-- HERO VERDICT + USB-C VISUALIZER -->
+      <section class="hero-grid">
+        <!-- Verdict Card -->
+        <div id="verdictCard" class="verdict-card verdict-waiting">
+          <div class="verdict-eyebrow">ผลการตัดสินคุณภาพ (FINAL VERDICT)</div>
+          <div id="verdictLabel" class="verdict-title">WAITING...</div>
+          <div class="verdict-meta">
+            <span id="verdictConf" class="verdict-conf">Confidence: -</span>
+            <span id="verdictRule" class="verdict-rule">Rule: รอสัญญาณจากเซนเซอร์</span>
+          </div>
+
+          <!-- Quick Record Bar (visible / enabled when Training Mode is unlocked) -->
+          <div id="recordToolbar" class="record-bar disabled-bar">
+            <span class="rec-hint">บันทึกตัวอย่าง (กดปุ่มหรือคีย์ลัดเมื่อปลดล็อก):</span>
+            <div class="rec-buttons">
+              <button class="btn rec-btn rec-blue" onclick="recordSample('blue5')">[B] blue5 (<span id="cnt_blue5">0</span>)</button>
+              <button class="btn rec-btn rec-white5" onclick="recordSample('white5')">[W] white5 (<span id="cnt_white5">0</span>)</button>
+              <button class="btn rec-btn rec-white2" onclick="recordSample('white2')">[D] white2 (<span id="cnt_white2">0</span>)</button>
+              <button class="btn rec-btn rec-mix" onclick="recordSample('mix')">[M] mix (<span id="cnt_mix">0</span>)</button>
+              <button id="btnUndo" class="btn rec-btn rec-undo" onclick="undoLastSample()" disabled>[Z] Undo</button>
+            </div>
+          </div>
+          <div id="toastMsg" class="toast-msg hidden"></div>
+        </div>
+
+        <!-- USB-C Port Dual-Edge Visualizer -->
+        <div class="usbc-card">
+          <div class="card-header-row">
+            <h3>จำลองขอบพอร์ต USB-C (Top vs Bottom Edge)</h3>
+            <span id="symMetrics" class="sym-badge">Ratio: - | ΔBlue: -</span>
+          </div>
+
+          <div class="usbc-diagram">
+            <!-- Top Edge Glow -->
+            <div class="edge-info edge-top-info">
+              <span class="edge-tag">S1 ขอบบน (SDA:4/5)</span>
+              <span id="s1PredBadge" class="mini-pred">-</span>
+              <span id="s1LuxText" class="lux-readout">- lx</span>
+              <span id="s1RatioText" class="ratio-readout">Blue: -</span>
+            </div>
+
+            <div class="usbc-shell">
+              <div id="usbcTopGlow" class="usbc-led-bar led-top"></div>
+              <div class="usbc-cavity">
+                <div class="usbc-tongue"></div>
+              </div>
+              <div id="usbcBotGlow" class="usbc-led-bar led-bottom"></div>
+            </div>
+
+            <!-- Bottom Edge Glow -->
+            <div class="edge-info edge-bot-info">
+              <span class="edge-tag">S2 ขอบล่าง (SDA:6/7)</span>
+              <span id="s2PredBadge" class="mini-pred">-</span>
+              <span id="s2LuxText" class="lux-readout">- lx</span>
+              <span id="s2RatioText" class="ratio-readout">Blue: -</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- DUAL 10-CHANNEL SPECTRAL BARS -->
+      <section class="sensors-grid">
+        <!-- Sensor 1 Card -->
+        <div class="sensor-card">
+          <div class="sensor-card-head">
+            <div>
+              <h3>Sensor 1 — ขอบบน (Top Edge)</h3>
+              <span id="s1SubMeta" class="sensor-meta">Clear: - | NIR: - | Peak: -</span>
+            </div>
+            <span id="s1ConnBadge" class="conn-pill conn-wait">Waiting</span>
+          </div>
+          <div id="s1Bars" class="bars-container"></div>
+        </div>
+
+        <!-- Sensor 2 Card -->
+        <div class="sensor-card">
+          <div class="sensor-card-head">
+            <div>
+              <h3>Sensor 2 — ขอบล่าง (Bottom Edge)</h3>
+              <span id="s2SubMeta" class="sensor-meta">Clear: - | NIR: - | Peak: -</span>
+            </div>
+            <span id="s2ConnBadge" class="conn-pill conn-wait">Waiting</span>
+          </div>
+          <div id="s2Bars" class="bars-container"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ==================== COLLAPSIBLE RIGHT DRAWER ==================== -->
+    <aside id="rightDrawer" class="right-drawer">
+      <div class="drawer-tabs">
+        <button id="tabBtnDataset" class="tab-btn active" onclick="switchDrawerTab('dataset')">📊 ชุดข้อมูล (cfg.py)</button>
+        <button id="tabBtnReports" class="tab-btn" onclick="switchDrawerTab('reports')">📈 กราฟวิเคราะห์ (5 รูป)</button>
+      </div>
+
+      <!-- TAB 1: DATASET MANAGER -->
+      <div id="tabDataset" class="drawer-body">
+        <div id="ambientCleanBox" class="clean-box hidden">
+          <div>
+            <strong>⚠️ พบแถวที่แสงห้องรั่วปนอยู่ <span id="ambLeakCount">0</span> แถว!</strong>
+            <p>แถวที่มี Clear &ge; 1200 หรือ NIR &ge; 35 จะทำให้โมเดลเพี้ยน แนะนำให้ล้างออก</p>
+          </div>
+          <button class="btn btn-danger-sm" onclick="cleanAmbientRows()">🧹 ล้างแถวแสงรั่วทั้งหมด</button>
+        </div>
+
+        <div class="filter-row">
+          <label>กรองคลาส:</label>
+          <select id="dsFilterSelect" onchange="renderDatasetList()">
+            <option value="all">แสดงทั้งหมด (All Classes)</option>
+            <option value="blue5">blue5</option>
+            <option value="white5">white5</option>
+            <option value="white2">white2</option>
+            <option value="mix">mix</option>
+          </select>
+          <button class="btn btn-outline-sm" onclick="loadDataset()">↻ รีเฟรช</button>
+        </div>
+
+        <div id="datasetList" class="dataset-list"></div>
+      </div>
+
+      <!-- TAB 2: REPORT CHARTS GENERATOR & VIEWER -->
+      <div id="tabReports" class="drawer-body hidden">
+        <div class="report-actions">
+          <button id="btnGenReport" class="btn btn-primary full-w" onclick="triggerGenerateReport()">
+            ⚡ สร้างกราฟวิเคราะห์ชุดใหม่ (Figure 1 – 5)
+          </button>
+          <div id="reportStatusText" class="report-status-note">กดปุ่มด้านบนเพื่ออัปเดตกราฟจาก cfg.py ล่าสุด</div>
+        </div>
+        <div id="chartsGallery" class="charts-gallery"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ==================== BOTTOM RECENT TIMELINE BAR ==================== -->
+  <footer class="timeline-bar">
+    <div class="timeline-label">ประวัติผลตรวจต่อเนื่อง (Live Stream):</div>
+    <div id="timelineStrip" class="timeline-strip"></div>
+  </footer>
+
+  <!-- ==================== LIGHTBOX MODAL FOR CHARTS ==================== -->
+  <div id="imgModal" class="img-modal hidden" onclick="closeModal()">
+    <span class="modal-close">&times;</span>
+    <img id="modalImg" src="" alt="Report Chart">
+    <div id="modalCaption" class="modal-caption"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
