@@ -2,11 +2,9 @@
 #include <WebServer.h>
 #include <Wire.h>
 #include <Adafruit_AS7341.h>
-#include <ESP32Ping.h>
-#include <ESPmDNS.h>
 #include "web_page.h"
 
-#define MDNS_HOSTNAME "as7341"  // เข้าใช้งานผ่าน http://as7341.local
+#define DEVICE_HOSTNAME "as7341"
 
 #define I2C1_SDA 4
 #define I2C1_SCL 5
@@ -18,7 +16,6 @@
 #define AS7341_I2CADDR_DEFAULT 0x39
 #endif
 
-#define MAX_CANDIDATE_IPS 6
 #define MAX_BAD_BSSIDS 6
 #define DHCP_RETRY_PER_AP 3
 
@@ -27,58 +24,43 @@ struct WifiProfile {
   const char* ssid;
   const char* pass;
   bool useStaticIP;
-  bool enforceExpectedSubnet;  // บังคับตรวจว่า DHCP ต้องจ่ายตรงวงกับ expectedGateway เท่านั้น
-  IPAddress candidateIPs[MAX_CANDIDATE_IPS];
-  IPAddress expectedGateway;  // ใช้ตรวจจับกรณีโดนแจก IP ผิดวง เช่น 192.168.1.xx
+  IPAddress staticIP;         // ใช้เฉพาะเมื่อ useStaticIP = true (เช่น Hotspot บน PC)
+  IPAddress expectedGateway;  // ใช้เป็น Gateway และใช้ตรวจจับกรณีโดนแจก IP ผิดวง
   IPAddress subnet;
-  IPAddress dns1;
-  IPAddress dns2;
 };
 
 WifiProfile WIFI_LIST[] = {
-  { "A",
-    "''''''''",
-    true,  // Hotspot บน Windows ใช้ Static IP ได้เสถียร 100%
+  // Hotspot ส่วนตัวบน PC: กำหนด Static IP ตรงได้ทันที
+  { "A", "''''''''",
     true,
-    { IPAddress(192, 168, 137, 201), IPAddress(192, 168, 137, 202), IPAddress(192, 168, 137, 203), IPAddress(192, 168, 137, 204), IPAddress(192, 168, 137, 205), IPAddress(192, 168, 137, 206) },
+    IPAddress(192, 168, 137, 201),
     IPAddress(192, 168, 137, 1),
-    IPAddress(255, 255, 255, 0),
-    IPAddress(8, 8, 8, 8),
-    IPAddress(1, 1, 1, 1) },
+    IPAddress(255, 255, 255, 0) },
 
-  { "AMD Takaya Office 2.4G",
-    "Takaya2026@",
-    false,  // รับ DHCP แต่บังคับกรองเฉพาะวง 10.87.1.x เท่านั้น (ป้องกันหลุดไป 192.168.1.xx)
-    true,
-    { IPAddress(10, 87, 1, 201), IPAddress(10, 87, 1, 202), IPAddress(10, 87, 1, 203), IPAddress(10, 87, 1, 204), IPAddress(10, 87, 1, 205), IPAddress(10, 87, 1, 206) },
+  // Wi-Fi ออฟฟิศ: รับ DHCP และบังคับรับเฉพาะวง 10.87.1.x เท่านั้น (ป้องกันหลุดไป 192.168.1.xx)
+  { "AMD Takaya Office 2.4G", "Takaya2026@",
+    false,
+    IPAddress(0, 0, 0, 0),
     IPAddress(10, 87, 1, 200),
-    IPAddress(255, 255, 255, 0),
-    IPAddress(8, 8, 8, 8),
-    IPAddress(1, 1, 1, 1) },
-
+    IPAddress(255, 255, 255, 0) },
   { "Handwork_2.4G",
     "takaya2022",
-    false,  // รับ DHCP แต่บังคับกรองเฉพาะวง 10.87.1.x เท่านั้น
-    true,
-    { IPAddress(10, 87, 1, 201), IPAddress(10, 87, 1, 202), IPAddress(10, 87, 1, 203), IPAddress(10, 87, 1, 204), IPAddress(10, 87, 1, 205), IPAddress(10, 87, 1, 206) },
+    false,
+    IPAddress(0, 0, 0, 0),
     IPAddress(10, 87, 1, 200),
-    IPAddress(255, 255, 255, 0),
-    IPAddress(8, 8, 8, 8),
-    IPAddress(1, 1, 1, 1) }
+    IPAddress(255, 255, 255, 0) }
 };
 
 const int WIFI_COUNT = sizeof(WIFI_LIST) / sizeof(WIFI_LIST[0]);
 const unsigned long WIFI_TIMEOUT_MS = 10000;
 const unsigned long SUBNET_CHECK_INTERVAL_MS = 5000;
-const unsigned long BAD_BSSID_EXPIRE_MS = 300000;  // ปลดแบน BSSID ทุก 5 นาทีเผื่อเราเตอร์กลับมาปกติ
+const unsigned long BAD_BSSID_EXPIRE_MS = 300000;  // ปลดบล็อก AP อัตโนมัติหลังครบ 5 นาที
 
 struct BadBssidEntry {
   bool active = false;
   uint8_t bssid[6] = { 0 };
   unsigned long addedMs = 0;
 };
-
-BadBssidEntry badBssids[MAX_BAD_BSSIDS];
 
 struct ScanCandidate {
   int profileIdx = 0;
@@ -88,16 +70,15 @@ struct ScanCandidate {
   int rssi = -999;
 };
 
-int currentWifiIdx = 0;
+BadBssidEntry badBssids[MAX_BAD_BSSIDS];
 ScanCandidate currentTarget;
-int dhcpWrongSubnetCount = 0;
+int currentWifiIdx = 0;
 bool wifiConnecting = false;
 bool wasWifiConnected = false;
-bool mdnsActive = false;
 unsigned long wifiAttemptStart = 0;
 unsigned long lastSubnetWatchdogMs = 0;
-// =========================================================
 
+// ================= โครงสร้างเซนเซอร์และ Web Server =================
 Adafruit_AS7341 as7341_1;
 Adafruit_AS7341 as7341_2;
 
@@ -117,18 +98,9 @@ struct SensorConfig {
 
 struct SensorData {
   bool connected = false;
-  uint16_t f1 = 0;     // 415nm (Violet)
-  uint16_t f2 = 0;     // 445nm (Indigo)
-  uint16_t f3 = 0;     // 480nm (Blue)
-  uint16_t f4 = 0;     // 515nm (Cyan)
-  uint16_t f5 = 0;     // 555nm (Green)
-  uint16_t f6 = 0;     // 590nm (Yellow)
-  uint16_t f7 = 0;     // 630nm (Orange)
-  uint16_t f8 = 0;     // 680nm (Red)
-  uint16_t clear = 0;  // Clear
-  uint16_t nir = 0;    // 910nm (NIR)
-
-  uint16_t r_est = 0, g_est = 0, b_est = 0;
+  uint16_t f1 = 0, f2 = 0, f3 = 0, f4 = 0;
+  uint16_t f5 = 0, f6 = 0, f7 = 0, f8 = 0;
+  uint16_t clear = 0, nir = 0;
   float red = 0, green = 0, blue = 0;
   bool saturated = false;
 };
@@ -158,7 +130,6 @@ void clearSensorData(int idx) {
   SensorData& s = sensors[idx];
   s.f1 = s.f2 = s.f3 = s.f4 = s.f5 = s.f6 = s.f7 = s.f8 = 0;
   s.clear = s.nir = 0;
-  s.r_est = s.g_est = s.b_est = 0;
   s.red = s.green = s.blue = 0;
   s.saturated = false;
 }
@@ -167,13 +138,13 @@ as7341_gain_t gainValueToEnum(float g) {
   if (g >= 512.0f) return AS7341_GAIN_512X;
   if (g >= 256.0f) return AS7341_GAIN_256X;
   if (g >= 128.0f) return AS7341_GAIN_128X;
-  if (g >= 64.0f) return AS7341_GAIN_64X;
-  if (g >= 32.0f) return AS7341_GAIN_32X;
-  if (g >= 16.0f) return AS7341_GAIN_16X;
-  if (g >= 8.0f) return AS7341_GAIN_8X;
-  if (g >= 4.0f) return AS7341_GAIN_4X;
-  if (g >= 2.0f) return AS7341_GAIN_2X;
-  if (g >= 1.0f) return AS7341_GAIN_1X;
+  if (g >= 64.0f)  return AS7341_GAIN_64X;
+  if (g >= 32.0f)  return AS7341_GAIN_32X;
+  if (g >= 16.0f)  return AS7341_GAIN_16X;
+  if (g >= 8.0f)   return AS7341_GAIN_8X;
+  if (g >= 4.0f)   return AS7341_GAIN_4X;
+  if (g >= 2.0f)   return AS7341_GAIN_2X;
+  if (g >= 1.0f)   return AS7341_GAIN_1X;
   return AS7341_GAIN_0_5X;
 }
 
@@ -181,13 +152,13 @@ float normalizeGainValue(float g) {
   if (g >= 512.0f) return 512.0f;
   if (g >= 256.0f) return 256.0f;
   if (g >= 128.0f) return 128.0f;
-  if (g >= 64.0f) return 64.0f;
-  if (g >= 32.0f) return 32.0f;
-  if (g >= 16.0f) return 16.0f;
-  if (g >= 8.0f) return 8.0f;
-  if (g >= 4.0f) return 4.0f;
-  if (g >= 2.0f) return 2.0f;
-  if (g >= 1.0f) return 1.0f;
+  if (g >= 64.0f)  return 64.0f;
+  if (g >= 32.0f)  return 32.0f;
+  if (g >= 16.0f)  return 16.0f;
+  if (g >= 8.0f)   return 8.0f;
+  if (g >= 4.0f)   return 4.0f;
+  if (g >= 2.0f)   return 2.0f;
+  if (g >= 1.0f)   return 1.0f;
   return 0.5f;
 }
 
@@ -238,7 +209,7 @@ void applySensorConfig(float gainVal, int intMsVal) {
   lastReadTime = millis();
 }
 
-// ================= ฟังก์ชันตรวจจับ BSSID แปลกปลอม & Subnet Guard =================
+// ================= ฟังก์ชันจัดการ Wi-Fi และป้องกัน IP ผิดวง =================
 String formatBssid(const uint8_t* b) {
   if (!b) return "-";
   char buf[18];
@@ -274,7 +245,7 @@ void addBssidToBlacklist(const uint8_t* bssid) {
       badBssids[i].active = true;
       memcpy(badBssids[i].bssid, bssid, 6);
       badBssids[i].addedMs = millis();
-      Serial.printf("🚫 บล็อก AP (BSSID: %s) ชั่วคราว 5 นาที เนื่องจากแจก IP ผิดวง!\n", formatBssid(bssid).c_str());
+      Serial.printf("🚫 บล็อก AP [%s] ชั่วคราว 5 นาที เนื่องจากแจก IP ผิดวง\n", formatBssid(bssid).c_str());
       return;
     }
   }
@@ -289,8 +260,6 @@ bool isCurrentIpInExpectedSubnet(int profileIdx) {
   IPAddress ip = WiFi.localIP();
   if (ip == IPAddress(0, 0, 0, 0)) return false;
 
-  if (!p.enforceExpectedSubnet) return true;
-
   for (int b = 0; b < 4; b++) {
     if ((ip[b] & p.subnet[b]) != (p.expectedGateway[b] & p.subnet[b])) {
       return false;
@@ -299,52 +268,20 @@ bool isCurrentIpInExpectedSubnet(int profileIdx) {
   return true;
 }
 
-void startMDNSService() {
-  MDNS.end();
-  if (MDNS.begin(MDNS_HOSTNAME)) {
-    MDNS.addService("http", "tcp", 80);
-    mdnsActive = true;
-    Serial.printf("🌐 เริ่มต้น mDNS สำเร็จ: http://%s.local\n", MDNS_HOSTNAME);
-  } else {
-    mdnsActive = false;
-    Serial.println("⚠️ เริ่มต้น mDNS ไม่สำเร็จ");
-  }
-}
-
 void printWifiInfo() {
   Serial.println("\n--- ข้อมูลเครือข่ายปัจจุบัน ---");
-  Serial.print("SSID:        ");
-  Serial.print(WiFi.SSID());
-  Serial.printf(" (RSSI: %d dBm)\n", WiFi.RSSI());
-  Serial.print("AP BSSID:    ");
-  Serial.println(WiFi.BSSIDstr());
-  Serial.print("MAC Address: ");
-  Serial.println(WiFi.macAddress());
-  Serial.print("IP Address:  ");
-  Serial.println(WiFi.localIP());
-  Serial.print("Gateway:     ");
-  Serial.println(WiFi.gatewayIP());
-  Serial.print("Subnet:      ");
-  Serial.println(WiFi.subnetMask());
-  Serial.print("Web App (IP):   http://");
-  Serial.println(WiFi.localIP());
-  if (mdnsActive) {
-    Serial.printf("Web App (mDNS): http://%s.local\n", MDNS_HOSTNAME);
-    Serial.printf("API (mDNS):     http://%s.local/api/data\n", MDNS_HOSTNAME);
-  }
-  Serial.print("API (IP):       http://");
-  Serial.print(WiFi.localIP());
-  Serial.println("/api/data");
+  Serial.printf("SSID:        %s (RSSI: %d dBm)\n", WiFi.SSID().c_str(), WiFi.RSSI());
+  Serial.printf("AP BSSID:    %s\n", WiFi.BSSIDstr().c_str());
+  Serial.printf("MAC Address: %s\n", WiFi.macAddress().c_str());
+  Serial.printf("IP Address:  %s\n", WiFi.localIP().toString().c_str());
+  Serial.printf("Gateway:     %s\n", WiFi.gatewayIP().toString().c_str());
+  Serial.printf("Web App:     http://%s\n", WiFi.localIP().toString().c_str());
+  Serial.printf("API:         http://%s/api/data\n", WiFi.localIP().toString().c_str());
   Serial.println("--------------------------------");
 }
 
-// สแกนหา AP (รวมถึงระบุ BSSID) ที่มีสัญญาณแรงที่สุดและไม่อยู่ใน Blacklist
 ScanCandidate scanBestWifiCandidate(bool allowClearBlacklist = true) {
   ScanCandidate best;
-  best.profileIdx = 0;
-  best.hasBssid = false;
-  best.rssi = -999;
-
   Serial.println("\n📡 กำลังสแกนหาสัญญาณ Wi-Fi ที่ดีที่สุด...");
   int n = WiFi.scanNetworks();
   if (n <= 0) {
@@ -353,7 +290,6 @@ ScanCandidate scanBestWifiCandidate(bool allowClearBlacklist = true) {
   }
 
   bool skippedBlacklisted = false;
-
   for (int i = 0; i < n; ++i) {
     String foundSSID = WiFi.SSID(i);
     int foundRSSI = WiFi.RSSI(i);
@@ -363,9 +299,9 @@ ScanCandidate scanBestWifiCandidate(bool allowClearBlacklist = true) {
     for (int j = 0; j < WIFI_COUNT; j++) {
       if (foundSSID == WIFI_LIST[j].ssid) {
         bool blocked = isBssidBlacklisted(foundBSSID);
-        Serial.printf("  - พบ [%s] BSSID:%s Ch:%d สัญญาณ:%d dBm %s\n",
+        Serial.printf("  - พบ [%s] BSSID:%s Ch:%d (%d dBm)%s\n",
                       foundSSID.c_str(), formatBssid(foundBSSID).c_str(), foundCh, foundRSSI,
-                      blocked ? "[ถูกข้ามชั่วคราว]" : "");
+                      blocked ? " [ข้ามชั่วคราว]" : "");
         if (blocked) {
           skippedBlacklisted = true;
           continue;
@@ -380,149 +316,28 @@ ScanCandidate scanBestWifiCandidate(bool allowClearBlacklist = true) {
       }
     }
   }
-
   WiFi.scanDelete();
 
-  // หากทุก AP ติด Blacklist หมด ให้ล้าง Blacklist แล้วสแกนใหม่อีกรอบเพื่อไม่ให้ค้างถาวร
   if (!best.hasBssid && skippedBlacklisted && allowClearBlacklist) {
-    Serial.println("🔄 ทุก AP ถูกบล็อกชั่วคราว ทำการรีเซ็ตรายการบล็อกเพื่อลองใหม่...");
+    Serial.println("🔄 ทุก AP ติดบล็อกชั่วคราว ทำการล้างรายการบล็อกเพื่อลองใหม่...");
     clearAllBlacklistedBssids();
     return scanBestWifiCandidate(false);
   }
 
   if (best.hasBssid) {
-    Serial.printf("🎯 เลือกเกาะ: %s [BSSID: %s] (%d dBm)\n",
+    Serial.printf("🎯 เลือกเกาะ: %s [%s] (%d dBm)\n",
                   WIFI_LIST[best.profileIdx].ssid, formatBssid(best.bssid).c_str(), best.rssi);
-  } else {
-    Serial.println("⚠️ ไม่พบชื่อ Wi-Fi ที่ตรงกับรายการที่ตั้งไว้ จะลองจากรายการแรก");
   }
   return best;
 }
 
-bool isIpInUse(IPAddress ipToCheck) {
-  Serial.print("  [Ping Test] กำลังตรวจเช็ค IP: ");
-  Serial.print(ipToCheck);
-  Serial.print(" ... ");
-
-  if (WiFi.localIP() == ipToCheck) {
-    Serial.println("✅ ได้รับ IP นี้จาก DHCP พอดี (ใช้งานได้)");
-    return false;
-  }
-
-  bool success = Ping.ping(ipToCheck, 2);
-  if (success) {
-    Serial.println("❌ ชนกับเครื่องอื่นในเครือข่าย! (มีเครื่องตอบกลับ)");
-    return true;
+void applyProfileNetworkConfig(const WifiProfile& p) {
+  if (p.useStaticIP) {
+    WiFi.config(p.staticIP, p.expectedGateway, p.subnet);
   } else {
-    Serial.println("✅ ว่างอยู่ (ไม่มีการตอบสนอง)");
-    return false;
+    WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
   }
-}
-
-// ตรวจสอบความถูกต้องของวงแลน (ป้องกัน Rogue DHCP 192.168.1.xx) และตั้งค่า Static IP หากเปิดใช้
-bool resolveAndValidateIP(int profileIdx) {
-  WifiProfile& p = WIFI_LIST[profileIdx];
-
-  IPAddress dhcpIP = WiFi.localIP();
-  IPAddress dhcpGW = WiFi.gatewayIP();
-  IPAddress dhcpSN = WiFi.subnetMask();
-
-  Serial.println("\n📋 [DHCP Info] ค่าที่ได้รับจริงจากเราเตอร์:");
-  Serial.print("  - DHCP IP:      ");
-  Serial.println(dhcpIP);
-  Serial.print("  - DHCP Gateway: ");
-  Serial.println(dhcpGW);
-  Serial.print("  - DHCP Subnet:  ");
-  Serial.println(dhcpSN);
-
-  // 1) ตรวจสอบว่าโดนแจก IP ผิดวง (เช่น 192.168.1.xx แทนที่จะเป็น 10.87.1.x) หรือไม่!
-  if (!isCurrentIpInExpectedSubnet(profileIdx)) {
-    Serial.printf("❌ ตรวจพบ IP ผิดวง! ได้รับ %s (ต้องการวงของ Gateway %s)\n",
-                  dhcpIP.toString().c_str(), p.expectedGateway.toString().c_str());
-
-    // ลองขอ DHCP ใหม่กับ AP เดิมก่อน เผื่อเป็นจังหวะ Rogue DHCP ตอบตัดหน้าเราเตอร์หลัก
-    for (int retry = 1; retry <= DHCP_RETRY_PER_AP; retry++) {
-      Serial.printf("🔄 ขอรับ IP ใหม่รอบที่ %d/%d เพื่อรอรับจากเราเตอร์หลัก (%s)...\n",
-                    retry, DHCP_RETRY_PER_AP, p.expectedGateway.toString().c_str());
-      WiFi.disconnect(false);
-      delay(300 + (esp_random() % 600));  // สุ่มหน่วงเวลาไม่ให้ชนจังหวะ Rogue DHCP เดิม
-      WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
-      WiFi.setHostname(MDNS_HOSTNAME);
-
-      if (currentTarget.hasBssid && currentTarget.profileIdx == profileIdx) {
-        WiFi.begin(p.ssid, p.pass, currentTarget.channel, currentTarget.bssid);
-      } else {
-        WiFi.begin(p.ssid, p.pass);
-      }
-
-      unsigned long tWait = millis();
-      while (WiFi.status() != WL_CONNECTED && (millis() - tWait < WIFI_TIMEOUT_MS)) {
-        delay(300);
-        Serial.print(".");
-      }
-      Serial.println();
-
-      if (WiFi.status() == WL_CONNECTED && isCurrentIpInExpectedSubnet(profileIdx)) {
-        Serial.print("✅ ได้รับ IP ถูกวงแล้ว: ");
-        Serial.println(WiFi.localIP());
-        break;
-      }
-    }
-
-    // ถ้าลองซ้ำครบแล้วยังได้ 192.168.1.xx แสดงว่า AP ต้นทางตัวนี้แจกผิดวงถาวร -> บล็อก BSSID นี้แล้วย้ายตัว!
-    if (WiFi.status() != WL_CONNECTED || !isCurrentIpInExpectedSubnet(profileIdx)) {
-      if (WiFi.status() == WL_CONNECTED) {
-        addBssidToBlacklist(WiFi.BSSID());
-      } else if (currentTarget.hasBssid) {
-        addBssidToBlacklist(currentTarget.bssid);
-      }
-      WiFi.disconnect(false);
-      return false;
-    }
-  }
-
-  // 2) หากไม่ได้เปิด Static IP (เช่น วงออฟฟิศ) ถือว่าผ่านเงื่อนไขวงแลนถูกต้องพร้อมใช้งานทันที
-  if (!p.useStaticIP) {
-    return true;
-  }
-
-  // 3) กรณีเปิด Static IP (เช่น Hotspot "A")
-  Serial.println("🔍 เริ่มกระบวนการตรวจสอบ IP ชนในวงแลน...");
-  IPAddress safeIP;
-  bool found = false;
-
-  for (int i = 0; i < MAX_CANDIDATE_IPS; i++) {
-    IPAddress candIP = p.candidateIPs[i];
-    if (candIP == IPAddress(0, 0, 0, 0)) continue;
-    if (!isIpInUse(candIP)) {
-      safeIP = candIP;
-      found = true;
-      break;
-    }
-  }
-
-  if (found && WiFi.localIP() != safeIP) {
-    IPAddress useGW = (WiFi.gatewayIP() != IPAddress(0, 0, 0, 0)) ? WiFi.gatewayIP() : p.expectedGateway;
-    IPAddress useSN = (WiFi.subnetMask() != IPAddress(0, 0, 0, 0)) ? WiFi.subnetMask() : p.subnet;
-
-    Serial.print("🎯 กำลังเชื่อมต่อใหม่ด้วย Static IP ที่ปลอดภัย: ");
-    Serial.println(safeIP);
-
-    WiFi.disconnect(false);
-    delay(200);
-    WiFi.config(safeIP, useGW, useSN, p.dns1, p.dns2);
-    WiFi.setHostname(MDNS_HOSTNAME);
-    WiFi.begin(p.ssid, p.pass);
-
-    unsigned long t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - t0 < WIFI_TIMEOUT_MS)) {
-      delay(300);
-      Serial.print(".");
-    }
-    Serial.println();
-  }
-
-  return (WiFi.status() == WL_CONNECTED);
+  WiFi.setHostname(DEVICE_HOSTNAME);
 }
 
 void startWifiCandidateAttempt(const ScanCandidate& cand) {
@@ -532,15 +347,13 @@ void startWifiCandidateAttempt(const ScanCandidate& cand) {
 
   WiFi.disconnect(false);
   delay(100);
-
-  WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
-  WiFi.setHostname(MDNS_HOSTNAME);
+  applyProfileNetworkConfig(p);
 
   if (cand.hasBssid) {
-    Serial.printf("กำลังลองเชื่อมต่อ Wi-Fi: %s [BSSID: %s]\n", p.ssid, formatBssid(cand.bssid).c_str());
+    Serial.printf("กำลังเชื่อมต่อ: %s [BSSID: %s]\n", p.ssid, formatBssid(cand.bssid).c_str());
     WiFi.begin(p.ssid, p.pass, cand.channel, cand.bssid);
   } else {
-    Serial.printf("กำลังลองเชื่อมต่อ Wi-Fi: %s\n", p.ssid);
+    Serial.printf("กำลังเชื่อมต่อ: %s\n", p.ssid);
     WiFi.begin(p.ssid, p.pass);
   }
 
@@ -548,39 +361,73 @@ void startWifiCandidateAttempt(const ScanCandidate& cand) {
   wifiAttemptStart = millis();
 }
 
+bool validateConnectedSubnet(int profileIdx) {
+  WifiProfile& p = WIFI_LIST[profileIdx];
+  if (isCurrentIpInExpectedSubnet(profileIdx)) return true;
+
+  Serial.printf("❌ ได้รับ IP ผิดวง: %s (ต้องการวงของ Gateway %s)\n",
+                WiFi.localIP().toString().c_str(), p.expectedGateway.toString().c_str());
+
+  for (int retry = 1; retry <= DHCP_RETRY_PER_AP; retry++) {
+    Serial.printf("🔄 ขอรับ DHCP ใหม่รอบที่ %d/%d...\n", retry, DHCP_RETRY_PER_AP);
+    WiFi.disconnect(false);
+    delay(300 + (esp_random() % 600));
+    applyProfileNetworkConfig(p);
+
+    if (currentTarget.hasBssid && currentTarget.profileIdx == profileIdx) {
+      WiFi.begin(p.ssid, p.pass, currentTarget.channel, currentTarget.bssid);
+    } else {
+      WiFi.begin(p.ssid, p.pass);
+    }
+
+    unsigned long tWait = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - tWait < WIFI_TIMEOUT_MS)) {
+      delay(300);
+      Serial.print(".");
+    }
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED && isCurrentIpInExpectedSubnet(profileIdx)) {
+      Serial.printf("✅ ได้รับ IP ถูกวงแล้ว: %s\n", WiFi.localIP().toString().c_str());
+      return true;
+    }
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    addBssidToBlacklist(WiFi.BSSID());
+  } else if (currentTarget.hasBssid) {
+    addBssidToBlacklist(currentTarget.bssid);
+  }
+  WiFi.disconnect(false);
+  return false;
+}
+
 void handleWifiFallback() {
   if (WiFi.status() == WL_CONNECTED) {
     if (!wasWifiConnected) {
       wifiConnecting = false;
-      if (resolveAndValidateIP(currentWifiIdx)) {
+      if (validateConnectedSubnet(currentWifiIdx)) {
         wasWifiConnected = true;
         lastSubnetWatchdogMs = millis();
-        startMDNSService();
         printWifiInfo();
       } else {
-        // ได้ IP ผิดวง (192.168.1.xx) ระบบบล็อก BSSID นั้นแล้ว -> สแกนหาตัวถัดไปทันที
-        ScanCandidate nextBest = scanBestWifiCandidate();
-        startWifiCandidateAttempt(nextBest);
+        startWifiCandidateAttempt(scanBestWifiCandidate());
       }
       return;
     }
 
-    // Watchdog เฝ้าระวังระหว่างทำงาน: หากต่ออายุ DHCP แล้วเผลอถูกสลับเป็น 192.168.1.xx ให้ดีดออกและขอใหม่ทันที!
+    // เฝ้าระวังระหว่างวันกรณีต่ออายุ DHCP แล้วหลุดไปวง 192.168.1.xx
     if (millis() - lastSubnetWatchdogMs >= SUBNET_CHECK_INTERVAL_MS) {
       lastSubnetWatchdogMs = millis();
       if (!isCurrentIpInExpectedSubnet(currentWifiIdx)) {
-        Serial.printf("⚠️ [Watchdog] ตรวจพบ IP เปลี่ยนไปอยู่วงแปลกปลอม (%s)! กำลังกู้คืนกลับสู่วงหลัก...\n",
+        Serial.printf("⚠️ ตรวจพบ IP เปลี่ยนไปอยู่วงแปลกปลอม (%s)! กำลังกู้คืน...\n",
                       WiFi.localIP().toString().c_str());
         wasWifiConnected = false;
-        mdnsActive = false;
-        MDNS.end();
-        if (!resolveAndValidateIP(currentWifiIdx)) {
-          ScanCandidate nextBest = scanBestWifiCandidate();
-          startWifiCandidateAttempt(nextBest);
-        } else {
+        if (validateConnectedSubnet(currentWifiIdx)) {
           wasWifiConnected = true;
-          startMDNSService();
           printWifiInfo();
+        } else {
+          startWifiCandidateAttempt(scanBestWifiCandidate());
         }
       }
     }
@@ -589,47 +436,34 @@ void handleWifiFallback() {
 
   if (wasWifiConnected) {
     wasWifiConnected = false;
-    mdnsActive = false;
-    MDNS.end();
-    Serial.println("Wi-Fi หลุดการเชื่อมต่อ! กำลังสแกนหาเครือข่ายที่สัญญาณดีที่สุดใหม่...");
-    ScanCandidate best = scanBestWifiCandidate();
-    startWifiCandidateAttempt(best);
+    Serial.println("Wi-Fi หลุดการเชื่อมต่อ! กำลังสแกนหาสัญญาณใหม่...");
+    startWifiCandidateAttempt(scanBestWifiCandidate());
     return;
   }
 
   if (!wifiConnecting || (millis() - wifiAttemptStart >= WIFI_TIMEOUT_MS)) {
     if (wifiConnecting) {
-      // หากเชื่อมต่อตัวเดิมไม่ติด ให้ลองวนโปรไฟล์ถัดไป
       ScanCandidate fallbackCand;
       fallbackCand.profileIdx = (currentWifiIdx + 1) % WIFI_COUNT;
-      fallbackCand.hasBssid = false;
       startWifiCandidateAttempt(fallbackCand);
     } else {
-      ScanCandidate best = scanBestWifiCandidate();
-      startWifiCandidateAttempt(best);
+      startWifiCandidateAttempt(scanBestWifiCandidate());
     }
   }
 }
 
 // ================= API Handlers =================
 String formatGainString(float g) {
-  if (g < 1.0f) return "0.5";
-  return String((int)g);
+  return (g < 1.0f) ? "0.5" : String((int)g);
 }
 
 String rawToJson(const SensorData& s) {
   String r = "{";
-  r += "\"f1\":" + String(s.f1) + ",";
-  r += "\"f2\":" + String(s.f2) + ",";
-  r += "\"f3\":" + String(s.f3) + ",";
-  r += "\"f4\":" + String(s.f4) + ",";
-  r += "\"f5\":" + String(s.f5) + ",";
-  r += "\"f6\":" + String(s.f6) + ",";
-  r += "\"f7\":" + String(s.f7) + ",";
-  r += "\"f8\":" + String(s.f8) + ",";
-  r += "\"clear\":" + String(s.clear) + ",";
-  r += "\"nir\":" + String(s.nir);
-  r += "}";
+  r += "\"f1\":" + String(s.f1) + ",\"f2\":" + String(s.f2) + ",";
+  r += "\"f3\":" + String(s.f3) + ",\"f4\":" + String(s.f4) + ",";
+  r += "\"f5\":" + String(s.f5) + ",\"f6\":" + String(s.f6) + ",";
+  r += "\"f7\":" + String(s.f7) + ",\"f8\":" + String(s.f8) + ",";
+  r += "\"clear\":" + String(s.clear) + ",\"nir\":" + String(s.nir) + "}";
   return r;
 }
 
@@ -642,8 +476,7 @@ String sensorToJson(int idx) {
   j += "\"connected\":" + String(s.connected ? "true" : "false") + ",";
   j += "\"raw\":" + rawToJson(s) + ",";
   j += "\"rgb\":{\"r\":" + String((int)s.red) + ",\"g\":" + String((int)s.green) + ",\"b\":" + String((int)s.blue) + "},";
-  j += "\"saturated\":" + String(s.saturated ? "true" : "false");
-  j += "}";
+  j += "\"saturated\":" + String(s.saturated ? "true" : "false") + "}";
   return j;
 }
 
@@ -661,8 +494,7 @@ void handleApiData() {
           + "\",\"ip\":\"" + WiFi.localIP().toString()
           + "\",\"gateway\":\"" + WiFi.gatewayIP().toString()
           + "\",\"mac\":\"" + WiFi.macAddress()
-          + "\",\"mdns\":\"http://" + String(MDNS_HOSTNAME) + ".local\""
-          + ",\"rssi\":" + String(WiFi.RSSI()) + "},";
+          + "\",\"rssi\":" + String(WiFi.RSSI()) + "},";
   json += "\"config\":{\"gain\":" + formatGainString(cfg.gain)
           + ",\"integration_ms\":" + String(cfg.intMs)
           + ",\"atime\":" + String(cfg.atime)
@@ -674,8 +506,7 @@ void handleApiData() {
   json += "\"saturated\":" + String(s1.saturated ? "true" : "false") + ",";
   json += "\"sensors\":[" + sensorToJson(0) + "," + sensorToJson(1) + "],";
   json += "\"led\":{\"mode\":\"" + led.mode + "\",\"r\":" + String(led.r) + ",\"g\":" + String(led.g) + ",\"b\":" + String(led.b) + "},";
-  json += "\"timestamp_ms\":" + String(lastTimestamp);
-  json += "}";
+  json += "\"timestamp_ms\":" + String(lastTimestamp) + "}";
 
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.send(200, "application/json", json);
@@ -696,13 +527,9 @@ void handleApiConfig() {
 void handleApiLed() {
   if (server.hasArg("mode")) {
     String m = server.arg("mode");
-    if (m == "auto" || m == "auto1") {
-      led.mode = "auto";
-    } else if (m == "auto2") {
-      led.mode = "auto2";
-    } else if (m == "manual") {
-      led.mode = "manual";
-    }
+    if (m == "auto" || m == "auto1") led.mode = "auto";
+    else if (m == "auto2") led.mode = "auto2";
+    else if (m == "manual") led.mode = "manual";
   }
 
   if (led.mode == "manual" && server.hasArg("r") && server.hasArg("g") && server.hasArg("b")) {
@@ -717,6 +544,7 @@ void handleApiLed() {
   server.send(200, "application/json", json);
 }
 
+// ================= การอ่านค่าเซนเซอร์ AS7341 =================
 void readSingleSensor(int idx) {
   if (!isSensorPresent(idx)) {
     if (sensors[idx].connected) {
@@ -743,41 +571,38 @@ void readSingleSensor(int idx) {
   }
 
   SensorData& s = sensors[idx];
-  s.f1 = readings[AS7341_CHANNEL_415nm_F1];
-  s.f2 = readings[AS7341_CHANNEL_445nm_F2];
-  s.f3 = readings[AS7341_CHANNEL_480nm_F3];
-  s.f4 = readings[AS7341_CHANNEL_515nm_F4];
-  s.f5 = readings[AS7341_CHANNEL_555nm_F5];
-  s.f6 = readings[AS7341_CHANNEL_590nm_F6];
-  s.f7 = readings[AS7341_CHANNEL_630nm_F7];
-  s.f8 = readings[AS7341_CHANNEL_680nm_F8];
+  s.f1    = readings[AS7341_CHANNEL_415nm_F1];
+  s.f2    = readings[AS7341_CHANNEL_445nm_F2];
+  s.f3    = readings[AS7341_CHANNEL_480nm_F3];
+  s.f4    = readings[AS7341_CHANNEL_515nm_F4];
+  s.f5    = readings[AS7341_CHANNEL_555nm_F5];
+  s.f6    = readings[AS7341_CHANNEL_590nm_F6];
+  s.f7    = readings[AS7341_CHANNEL_630nm_F7];
+  s.f8    = readings[AS7341_CHANNEL_680nm_F8];
   s.clear = readings[AS7341_CHANNEL_CLEAR];
-  s.nir = readings[AS7341_CHANNEL_NIR];
+  s.nir   = readings[AS7341_CHANNEL_NIR];
 
   uint32_t rBand = (uint32_t)s.f7 + (uint32_t)s.f8 + ((uint32_t)s.f6 / 2);
   uint32_t gBand = (uint32_t)s.f4 + (uint32_t)s.f5 + ((uint32_t)s.f6 / 2);
   uint32_t bBand = (uint32_t)s.f2 + (uint32_t)s.f3 + ((uint32_t)s.f1 / 2);
 
-  s.r_est = (uint16_t)min((uint32_t)65535, rBand / 2);
-  s.g_est = (uint16_t)min((uint32_t)65535, gBand / 2);
-  s.b_est = (uint16_t)min((uint32_t)65535, bBand / 2);
-
-  uint32_t totalVis = rBand + gBand + bBand;
-  if (totalVis == 0 || s.clear == 0) {
-    s.red = 0;
-    s.green = 0;
-    s.blue = 0;
+  if (rBand + gBand + bBand == 0 || s.clear == 0) {
+    s.red = s.green = s.blue = 0;
   } else {
     uint32_t maxBand = max(rBand, max(gBand, bBand));
     float brightnessFactor = constrain((float)s.clear / 120.0f, 0.15f, 1.0f);
     if (maxBand > 0) {
-      s.red = constrain(((float)rBand / (float)maxBand) * 255.0f * brightnessFactor, 0.0f, 255.0f);
+      s.red   = constrain(((float)rBand / (float)maxBand) * 255.0f * brightnessFactor, 0.0f, 255.0f);
       s.green = constrain(((float)gBand / (float)maxBand) * 255.0f * brightnessFactor, 0.0f, 255.0f);
-      s.blue = constrain(((float)bBand / (float)maxBand) * 255.0f * brightnessFactor, 0.0f, 255.0f);
+      s.blue  = constrain(((float)bBand / (float)maxBand) * 255.0f * brightnessFactor, 0.0f, 255.0f);
     }
   }
 
-  s.saturated = (s.f1 >= cfg.satLimit || s.f2 >= cfg.satLimit || s.f3 >= cfg.satLimit || s.f4 >= cfg.satLimit || s.f5 >= cfg.satLimit || s.f6 >= cfg.satLimit || s.f7 >= cfg.satLimit || s.f8 >= cfg.satLimit || s.clear >= cfg.satLimit || s.nir >= cfg.satLimit);
+  s.saturated = (
+    s.f1 >= cfg.satLimit || s.f2 >= cfg.satLimit || s.f3 >= cfg.satLimit || s.f4 >= cfg.satLimit ||
+    s.f5 >= cfg.satLimit || s.f6 >= cfg.satLimit || s.f7 >= cfg.satLimit || s.f8 >= cfg.satLimit ||
+    s.clear >= cfg.satLimit || s.nir >= cfg.satLimit
+  );
 }
 
 void setup() {
@@ -807,14 +632,12 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(false);
-  WiFi.setHostname(MDNS_HOSTNAME);
+  WiFi.setHostname(DEVICE_HOSTNAME);
 
-  Serial.print("📌 ESP32 MAC Address: ");
-  Serial.println(WiFi.macAddress());
+  Serial.printf("📌 ESP32 MAC Address: %s\n", WiFi.macAddress().c_str());
 
   for (int attempt = 0; attempt < WIFI_COUNT + 2; attempt++) {
-    ScanCandidate best = scanBestWifiCandidate();
-    startWifiCandidateAttempt(best);
+    startWifiCandidateAttempt(scanBestWifiCandidate());
 
     while (WiFi.status() != WL_CONNECTED && (millis() - wifiAttemptStart < WIFI_TIMEOUT_MS)) {
       delay(500);
@@ -823,10 +646,9 @@ void setup() {
 
     if (WiFi.status() == WL_CONNECTED) {
       wifiConnecting = false;
-      if (resolveAndValidateIP(currentWifiIdx)) {
+      if (validateConnectedSubnet(currentWifiIdx)) {
         wasWifiConnected = true;
         lastSubnetWatchdogMs = millis();
-        startMDNSService();
         printWifiInfo();
         break;
       }
